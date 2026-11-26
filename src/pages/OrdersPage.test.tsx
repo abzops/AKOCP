@@ -10,6 +10,20 @@ vi.mock('../context/AppDataContext', () => ({ useAppData: () => ({ snapshot: sta
 afterEach(() => { cleanup(); vi.clearAllMocks() })
 
 describe('board review handoffs', () => {
+  it('opens ready orders with a direct delivery action and clears the queue filter', () => {
+    const order = { id: 'ready', order_number: 'AK-READY', status: 'completed', payment_status: 'confirmed',
+      track_name: 'Ready song', created_at: '2026-10-23T00:00:00Z', price: 350 } as Order
+    state.snapshot.orders = [order, { ...order, id: 'done', order_number: 'AK-DONE', status: 'delivered', track_name: 'Delivered song' }]
+    state.execute.mockImplementationOnce((_key, _message, action) => action())
+    render(<MemoryRouter><OrdersPage /></MemoryRouter>)
+    fireEvent.click(screen.getByRole('button', { name: /Ready to deliver/ }))
+    expect(screen.queryByText('Delivered song')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Mark delivered' }))
+    expect(state.service.updateOrderStatus).toHaveBeenCalledWith('ready', 'delivered', expect.objectContaining({ id: 'owner' }), 'completed')
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    expect(screen.getByText('Delivered song')).toBeVisible()
+  })
+
   it('opens completion and cancellation review without saving either from the drop/menu action', async () => {
     state.snapshot.orders = [{ id: 'o', order_number: 'AK-REVIEW', status: 'in_progress', payment_status: 'confirmed', track_name: 'Review song', created_at: '2026-10-23T00:00:00Z', price: 350 } as Order]
     render(<MemoryRouter><OrdersPage /></MemoryRouter>)

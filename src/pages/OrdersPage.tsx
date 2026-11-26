@@ -9,20 +9,29 @@ import { downloadCsv, formatCurrency, formatDate, fromNow, normalizeSearch, paym
 import { CreateOrderModal } from '../components/CreateOrderModal'
 import { businessDate } from '../lib/dashboard'
 import { OrderBoard } from '../components/OrderBoard'
+import { OrderQuickActions } from '../components/OrderQuickActions'
 import { OrderOperations, OrderPayments } from '../components/OrderOperations'
 import { FollowupComposer } from '../components/FollowupComposer'
 import { orderBalance } from '../lib/operations'
 import { workflowMoveError } from '../lib/order-workflow'
 import type { Order, OrderDeletionPreview, OrderStatus } from '../types'
+import './orders.css'
 
 const statuses: Array<'all' | OrderStatus> = ['all', 'inquiry', 'payment_pending', 'in_progress', 'completed', 'delivered', 'cancelled']
+const workingStatuses: OrderStatus[] = ['inquiry', 'payment_pending', 'in_progress']
+const needsAttentionSoon = (order: Order) => Boolean(order.due_date && workingStatuses.includes(order.status) && new Date(order.due_date).getTime() <= Date.now() + 2 * 86400000)
+const queueLabels: Record<string, string> = {
+  active: 'Active orders', due_soon: 'Due soon or overdue', payment_review: 'Proofs to confirm',
+  overdue: 'Overdue orders', due_today: 'Due today', unpaid: 'Unconfirmed quote balances',
+  balance_review: 'Payment differences', unassigned: 'Unassigned orders', revisions: 'Revision requests'
+}
 
 export function OrdersPage() {
   const { profile } = useAuth()
   const { snapshot, service, execute, busyAction, showToast, offline } = useAppData()
   const [params, setParams] = useSearchParams()
   const [query, setQuery] = useState('')
-  const [viewMode,setViewMode]=useState<'board'|'list'>('board')
+  const [viewMode, setViewMode] = useState<'board' | 'list'>(() => window.matchMedia?.('(max-width: 760px)').matches ? 'list' : 'board')
   const [visibleRows,setVisibleRows]=useState(50)
   const [dashboardView, setDashboardView] = useState('')
   const [status, setStatus] = useState<'all' | OrderStatus>('all')
@@ -97,6 +106,8 @@ export function OrdersPage() {
   const selectedCurrent=selected?snapshot.orders.find(o=>o.id===selected.id)??selected:null
   const filtered = snapshot.orders.filter((order) => {
     const open=!['delivered','cancelled'].includes(order.status)
+    if (dashboardView === 'active' && !workingStatuses.includes(order.status)) return false
+    if (dashboardView === 'due_soon' && !needsAttentionSoon(order)) return false
     if (dashboardView==='overdue' && !(open&&order.due_date&&order.due_date<today)) return false
     if (dashboardView==='due_today' && !(open&&order.due_date===today)) return false
     if (dashboardView==='payment_review' && !snapshot.payments.some(p=>p.order_id===order.id&&p.status==='pending')) return false
@@ -108,15 +119,23 @@ export function OrdersPage() {
     const text = normalizeSearch(`${order.order_number} ${order.track_name} ${order.language} ${order.customer?.name} ${order.customer?.phone} ${order.service?.code}`)
     return matchesStatus && text.includes(normalizeSearch(query))
   })
-  const pendingPayments = snapshot.payments.filter((payment) => payment.status === 'pending').length
-  const dueSoon = snapshot.orders.filter((order) => order.due_date && !['completed', 'delivered', 'cancelled'].includes(order.status) && new Date(order.due_date).getTime() <= Date.now() + 2 * 86400000).length
+  const pendingOrderIds = new Set(snapshot.payments.filter(payment => payment.status === 'pending').map(payment => payment.order_id))
+  const dueSoon = snapshot.orders.filter(needsAttentionSoon).length
+  const ready = snapshot.orders.filter(order => order.status === 'completed').length
+  const showQueue = (queue: string, stage: 'all' | OrderStatus = 'all') => {
+    setQuery('')
+    setDashboardView(queue)
+    setStatus(stage)
+    setViewMode('list')
+  }
+  const clearFilters = () => { setQuery(''); setDashboardView(''); setStatus('all') }
 
   const openDetails = (order: Order) => setSelected(order)
   const changeStatus = async (order: Order, nextStatus: OrderStatus) => {
     await execute(`order-${order.id}`, `Order marked ${statusLabels[nextStatus].toLowerCase()}`, () => service.updateOrderStatus(order.id, nextStatus, profile, order.status))
     setSelected(null)
   }
-  const moveBoardOrder = async (dragged: Order, target: OrderStatus) => {
+  const moveOrder = async (dragged: Order, target: OrderStatus) => {
     if (offline || busyAction) return
     const current = snapshot.orders.find(order => order.id === dragged.id)
     if (!current) { showToast({ type: 'error', title: 'Order no longer available', message: 'Refresh the board and try again.' }); return }
@@ -126,6 +145,13 @@ export function OrdersPage() {
     if (target === 'cancelled') { setCancelOrder(current); return }
     await changeStatus(current, target)
   }
+  const openPayment = (order: Order) => {
+    if (pendingOrderIds.has(order.id) || order.payment_status === 'proof_uploaded') openDetails(order)
+    else setPaymentOrder(order)
+  }
+  const statusActions = (order: Order) => <OrderQuickActions order={order} onMove={target => void moveOrder(order, target)}
+    onPayment={openPayment} proofPending={pendingOrderIds.has(order.id)} disabled={offline || Boolean(busyAction)}
+    saving={busyAction === `order-${order.id}`} />
   const confirmPayment = async (order: Order) => {
     const payment = snapshot.payments.find((item) => item.order_id === order.id && item.status === 'pending')
     if (!payment) return
@@ -170,24 +196,42 @@ export function OrdersPage() {
 
   return (
     <div className="page-stack orders-page">
-      <PageHeader eyebrow="Customer workflow" title="Orders" description="Search inventory first, capture payment, create once, and reuse the track." action={<div className="button-row"><Button variant="secondary" icon={<Download size={16} />} onClick={exportOrders}>Export CSV</Button><Button icon={<Plus size={17} />} onClick={() => setCreateOpen(true)}>New order</Button></div>} />
-      <div className="summary-strip">
-        <div><ClipboardCheck size={19} /><span><strong>{snapshot.orders.filter((order) => ['inquiry', 'payment_pending', 'in_progress'].includes(order.status)).length}</strong>Active orders</span></div>
-        <div><CircleDollarSign size={19} /><span><strong>{pendingPayments}</strong>Proofs to confirm</span></div>
-        <div><CalendarDays size={19} /><span><strong>{dueSoon}</strong>Due within 48 hours</span></div>
-        <div><PackageCheck size={19} /><span><strong>{snapshot.orders.filter((order) => order.status === 'completed').length}</strong>Ready to deliver</span></div>
+      <PageHeader title="Orders" description="Find an order, see what it needs, and move it forward." action={<div className="button-row"><Button variant="secondary" icon={<Download size={16} />} onClick={exportOrders}>Export CSV</Button><Button icon={<Plus size={17} />} onClick={() => setCreateOpen(true)}>New order</Button></div>} />
+      <div className="summary-strip order-queues" role="group" aria-label="Order shortcuts">
+        <button type="button" aria-pressed={dashboardView === 'active'} onClick={() => showQueue('active')}><ClipboardCheck size={19} /><span><strong>{snapshot.orders.filter(order => workingStatuses.includes(order.status)).length}</strong>Active orders</span></button>
+        <button type="button" aria-pressed={dashboardView === 'payment_review'} onClick={() => showQueue('payment_review')}><CircleDollarSign size={19} /><span><strong>{snapshot.orders.filter(order => pendingOrderIds.has(order.id)).length}</strong>Proofs to confirm</span></button>
+        <button type="button" aria-pressed={dashboardView === 'due_soon'} onClick={() => showQueue('due_soon')}><CalendarDays size={19} /><span><strong>{dueSoon}</strong>Due soon or overdue</span></button>
+        <button type="button" aria-pressed={status === 'completed' && !dashboardView} onClick={() => showQueue('', 'completed')}><PackageCheck size={19} /><span><strong>{ready}</strong>Ready to deliver</span></button>
       </div>
-      {dashboardView && <div className="form-notice"><span>Showing {({overdue:'overdue orders',due_today:'orders due today',payment_review:'orders with payment proofs awaiting review',unpaid:'orders with unconfirmed quote balances',balance_review:'orders with payment differences to review',unassigned:'unassigned open orders',revisions:'orders with revision requests'} as Record<string,string>)[dashboardView]??dashboardView}</span><Button variant="ghost" onClick={()=>setDashboardView('')}>Clear dashboard filter</Button></div>}
+      {dashboardView && <div className="form-notice"><span>{queueLabels[dashboardView] ?? dashboardView}</span></div>}
       <div className="ops-view-switch" role="group" aria-label="Order display"><button aria-pressed={viewMode==='board'} onClick={()=>setViewMode('board')}>Workflow board</button><button aria-pressed={viewMode==='list'} onClick={()=>setViewMode('list')}>List</button></div>
       <Card className="table-card orders-table-card">
         <div className="table-toolbar">
-          <div className="table-search"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search ID, customer, phone or track…" /></div>
-          <div className="filter-select"><Filter size={16} /><select value={status} onChange={(event) => setStatus(event.target.value as typeof status)}>{statuses.map((item) => <option key={item} value={item}>{item === 'all' ? 'All statuses' : statusLabels[item]}</option>)}</select></div>
+          <div className="table-search"><Search size={17} /><input aria-label="Search orders" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Order, customer, phone or song" /></div>
+          <div className="filter-select"><Filter size={16} /><select aria-label="Order status filter" value={status} onChange={(event) => { setDashboardView(''); setStatus(event.target.value as typeof status) }}>{statuses.map((item) => <option key={item} value={item}>{item === 'all' ? 'All statuses' : statusLabels[item]}</option>)}</select></div>
+          {(query || dashboardView || status !== 'all') && <Button variant="ghost" onClick={clearFilters}>Clear filters</Button>}
           <span className="result-count">{filtered.length} order{filtered.length === 1 ? '' : 's'}</span>
         </div>
-        {viewMode==='board'?<OrderBoard orders={filtered} payments={snapshot.payments} onOpen={openDetails} onMove={moveBoardOrder} disabled={offline || Boolean(busyAction)}/>:filtered.length ? <>
-          <div className="responsive-table order-table"><table><thead><tr><th>Order</th><th>Customer</th><th>Service</th><th>Due date</th><th>Payment</th><th>Status</th><th className="align-right">Amount</th><th /></tr></thead><tbody>{filtered.slice(0,visibleRows).map((order) => <tr key={order.id} onClick={() => openDetails(order)}><td><strong>{order.order_number}</strong><small>{fromNow(order.created_at)}</small></td><td><strong>{order.customer?.name ?? 'Unknown'}</strong><small>{order.customer?.phone}</small></td><td><span className="service-code">{order.service?.code}</span><small>{order.track_name}</small></td><td>{formatDate(order.due_date)}<small>{order.language}</small></td><td><StatusBadge status={order.payment_status} /></td><td><StatusBadge status={order.status} /></td><td className="align-right"><strong>{formatCurrency(order.price)}</strong></td><td><ChevronRight size={17} /></td></tr>)}</tbody></table></div>
-          <div className="mobile-order-list">{filtered.slice(0,visibleRows).map((order) => <button key={order.id} onClick={() => openDetails(order)}><div className="mobile-order-top"><span><strong>{order.order_number}</strong><small>{fromNow(order.created_at)}</small></span><b>{formatCurrency(order.price)}</b></div><h3>{order.track_name}</h3><p>{order.customer?.name} · {order.language}</p><div><StatusBadge status={order.status} /><StatusBadge status={order.payment_status} /></div></button>)}</div>
+        {filtered.length && viewMode === 'board' ? <OrderBoard orders={filtered} payments={snapshot.payments} onOpen={openDetails}
+          onMove={moveOrder} onPayment={openPayment} disabled={offline || Boolean(busyAction)} /> : filtered.length ? <>
+          <div className="order-list" aria-label="Order list">{filtered.slice(0, visibleRows).map(order => (
+            <article className="order-list-item" key={order.id}>
+              <button type="button" className="order-list-details" onClick={() => openDetails(order)}>
+                <span className="order-list-info">
+                  <small>{order.order_number}</small>
+                  <strong>{order.track_name}</strong>
+                  <span>{order.customer?.name ?? 'Unknown customer'} · {order.service?.code ?? order.language}</span>
+                </span>
+                <span className="order-list-facts">
+                  <strong>{formatCurrency(order.price)}</strong>
+                  <small>{order.due_date ? `Due ${formatDate(order.due_date)}` : 'No due date'}</small>
+                  <span className="order-list-badges"><StatusBadge status={order.status} /><StatusBadge status={order.payment_status} /></span>
+                </span>
+                <ChevronRight size={17} aria-hidden="true" />
+              </button>
+              {statusActions(order)}
+            </article>
+          ))}</div>
           {filtered.length>visibleRows&&<Button variant="ghost" onClick={()=>setVisibleRows(n=>n+50)}>Show {Math.min(50,filtered.length-visibleRows)} more orders</Button>}
         </> : <EmptyState icon={<ClipboardCheck size={25} />} title="No matching orders" description="Adjust the filters or create a new customer order." action={<Button icon={<Plus size={16} />} onClick={() => setCreateOpen(true)}>New order</Button>} />}
       </Card>

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { DndContext, DragOverlay, KeyboardSensor, PointerSensor, pointerWithin, rectIntersection, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent, type KeyboardCoordinateGetter } from '@dnd-kit/core'
 import { GripVertical, LoaderCircle } from 'lucide-react'
 import { Badge, Button, EmptyState, cn } from './ui'
+import { OrderQuickActions } from './OrderQuickActions'
 import { formatCurrency, formatDate, fromNow, statusLabels } from '../lib/format'
 import { businessDate } from '../lib/dashboard'
 import { orderBalance } from '../lib/operations'
@@ -26,10 +27,11 @@ interface BoardProps {
   payments: Payment[]
   onOpen(order: Order): void
   onMove?(order: Order, status: OrderStatus): void | Promise<void>
+  onPayment?(order: Order): void
   disabled?: boolean
 }
 
-export function OrderBoard({ orders, payments, onOpen, onMove, disabled = false }: BoardProps) {
+export function OrderBoard({ orders, payments, onOpen, onMove, onPayment, disabled = false }: BoardProps) {
   const [limits, setLimits] = useState<Partial<Record<OrderStatus, number>>>({})
   const [activeId, setActiveId] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
@@ -59,7 +61,7 @@ export function OrderBoard({ orders, payments, onOpen, onMove, disabled = false 
     if (order && target && target !== order.status) void move(order, target)
   }
   return <>
-    <p className="ops-board-help">Drag the grip to move an order. On touch, drag from the grip; or use “Move to” on the card. Completion and cancellation ask for review.</p>
+    <p className="ops-board-help">Use the action on a card to move it forward. You can also drag its grip or use “Move to”.</p>
     <p className="ops-board-notice" role="status">{notice || (disabled ? 'Stage changes are unavailable while offline or another action is saving.' : '')}</p>
     <DndContext sensors={sensors} collisionDetection={args => args.pointerCoordinates ? pointerWithin(args) : rectIntersection(args)}
       accessibility={{ screenReaderInstructions: { draggable: 'Press Space to pick up an order. Use arrow keys to move between available stages. Press Space to drop, or Escape to cancel. You can also use the Move to menu.' } }}
@@ -67,7 +69,7 @@ export function OrderBoard({ orders, payments, onOpen, onMove, disabled = false 
       <div className="ops-board" aria-label="Order workflow board">{workflowColumns.map(status => {
         const rows = orders.filter(order => order.status === status), limit = limits[status] ?? 10
         return <BoardColumn key={status} status={status} count={rows.length} active={active}>
-          {rows.length ? rows.slice(0, limit).map(order => <BoardOrder key={order.id} order={order} payments={payments} onOpen={onOpen} onMove={target => void move(order, target)} disabled={locked} saving={savingId === order.id} />)
+          {rows.length ? rows.slice(0, limit).map(order => <BoardOrder key={order.id} order={order} payments={payments} onOpen={onOpen} onMove={target => void move(order, target)} onPayment={onPayment} disabled={locked} saving={savingId === order.id} />)
             : <EmptyState title="Clear" description="No orders in this stage." />}
           {rows.length > limit && <Button variant="ghost" onClick={() => setLimits(current => ({ ...current, [status]: limit + 20 }))}>Show {Math.min(rows.length - limit, 20)} more</Button>}
         </BoardColumn>
@@ -87,16 +89,16 @@ function BoardColumn({ status, count, active, children }: { status: OrderStatus;
   </section>
 }
 
-function BoardOrder({ order, payments, onOpen, onMove, disabled, saving }: { order: Order; payments: Payment[]; onOpen(order: Order): void; onMove(status: OrderStatus): void; disabled: boolean; saving: boolean }) {
+function BoardOrder({ order, payments, onOpen, onMove, onPayment, disabled, saving }: { order: Order; payments: Payment[]; onOpen(order: Order): void; onMove(status: OrderStatus): void; onPayment?(order: Order): void; disabled: boolean; saving: boolean }) {
   const targets = workflowTargets(order)
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, isDragging } = useDraggable({ id: order.id, data: { status: order.status }, disabled: disabled || !targets.length })
   const balance = orderBalance(order, payments)
   const overdue = order.due_date && order.due_date < businessDate(new Date()) && !['delivered', 'cancelled'].includes(order.status)
   return <article ref={setNodeRef} className={cn('ops-board-card', isDragging && 'ops-board-dragging')} aria-busy={saving}>
     <button className="ops-board-order" onClick={() => onOpen(order)}><span>{order.order_number}<b>{formatCurrency(order.price)}</b></span><h3>{order.track_name}</h3><p>{order.customer?.name ?? 'Customer'} · {order.service?.code}</p><div><Badge tone={balance.review ? 'yellow' : balance.balance === 0 ? 'green' : 'blue'}>{balance.label}</Badge>{order.revision_requested && <Badge tone="yellow">Revision</Badge>}</div><small className={overdue ? 'ops-overdue' : ''}>{order.due_date ? `Due ${formatDate(order.due_date)}${overdue ? ' · overdue' : ''}` : 'No due date'}</small><small>{order.assignee?.full_name ?? 'Unassigned'} · Created {fromNow(order.created_at)}</small></button>
-    {targets.length > 0 && <div className="ops-board-card-actions">
-      <button type="button" ref={setActivatorNodeRef} {...attributes} {...listeners} aria-label={`Drag ${order.order_number}`} title="Drag to another stage" className="ops-board-grip" disabled={disabled}>{saving ? <LoaderCircle size={18} className="animate-spin" /> : <GripVertical size={18} />}</button>
-      <select aria-label={`Move ${order.order_number} to`} disabled={disabled} value="" onChange={event => onMove(event.target.value as OrderStatus)}><option value="">{saving ? 'Saving…' : 'Move to…'}</option>{targets.map(target => <option value={target} key={target}>{statusLabels[target]}{target === 'completed' || target === 'cancelled' ? ' · review' : ''}</option>)}</select>
+    {(targets.length > 0 || balance.pending > 0) && <div className="ops-board-card-actions">
+      {targets.length > 0 && <button type="button" ref={setActivatorNodeRef} {...attributes} {...listeners} aria-label={`Drag ${order.order_number}`} title="Drag to another stage" className="ops-board-grip" disabled={disabled}>{saving ? <LoaderCircle size={18} className="animate-spin" /> : <GripVertical size={18} />}</button>}
+      <OrderQuickActions order={order} onMove={onMove} onPayment={onPayment} proofPending={balance.pending > 0} disabled={disabled} saving={saving} />
     </div>}
   </article>
 }
